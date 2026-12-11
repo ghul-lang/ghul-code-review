@@ -193,6 +193,20 @@ on:
         description: "Fetch STYLE.md from ghul-lang/ghul-style main into the workspace root, for repos whose diffs carry human-facing prose or example code. Requires gh-app-id, and ghul-style named in extra-repositories."
         type: boolean
         default: false
+      prose-review:
+        description: >-
+          Run an advisory prose pass after the review: a grep for the known
+          prose tics, then one low-tier model call that sees only the Markdown
+          paragraphs the PR adds and the rule sheet (RULES.md, REVIEWER.md)
+          from ghul-lang/ghul-style. Its findings go in one PR comment, updated
+          in place on later runs, and never change the review's verdict.
+          Requires gh-app-id, and ghul-style named in extra-repositories.
+        type: boolean
+        default: false
+      prose-review-max-passages:
+        description: "Most paragraphs the prose pass reads, in batches of 40, one model call each; a larger diff has its first paragraphs read and the comment says how many were left."
+        type: number
+        default: 160
       extra-repositories:
         description: "Additional repository names (newline- or comma-separated, same owner) the App token should reach, for prompts that read a file from a sibling repo. The calling repository is always included."
         type: string
@@ -926,6 +940,13 @@ jobs:
         echo "PROVIDER=$PROVIDER" >> "$GITHUB_ENV"
         echo "TIER=$TIER" >> "$GITHUB_ENV"
         echo "MODEL=$MODEL" >> "$GITHUB_ENV"
+
+        # The prose pass runs on the provider's low tier: it reads a few
+        # paragraphs against a one-page sheet, and a small model given only
+        # that measured as well as a larger one.
+        PROSE_MODEL=$(echo "$FLEET_JSON" | jq -r --arg p "$PROVIDER" '.models[$p].low // empty')
+        [ -n "$PROSE_MODEL" ] || PROSE_MODEL=$(fallback_model "$PROVIDER" low)
+        echo "PROSE_MODEL=$PROSE_MODEL" >> "$GITHUB_ENV"
         echo "::notice::code review provider=$PROVIDER tier=$TIER model=$MODEL"
 
     - name: Install claude CLI
@@ -1380,6 +1401,120 @@ jobs:
           gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" -X POST --input review-salvaged-body.json \
             && echo "::notice::salvaged a partial review as a body-only review" \
             || echo "::warning::salvage failed — the run posted nothing"
+        fi
+
+    # An advisory second pass over the prose the pull request adds, separate
+    # from the review so that it reads only that prose against a one-page rule
+    # sheet. A review of the whole diff reads prose with the code and the
+    # references competing for its attention, and in practice passed most of
+    # the sentence-shape problems the sheet names. The pass never changes the
+    # review's verdict: its findings go in one comment, updated in place.
+    - name: Prose pass (advisory)
+      if: ${{ inputs.prose-review && !cancelled() && steps.provider.outcome == 'success' }}
+      continue-on-error: true
+      timeout-minutes: 3
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        PR_NUMBER: ${{ env.PR_NUMBER }}
+        REPO: ${{ github.repository }}
+        MAX_PASSAGES: ${{ inputs.prose-review-max-passages }}
+      run: |
+        set -uo pipefail
+        P="$PWD/.review-context/prose"
+        mkdir -p "$P/sheet/tools"
+        [ -f .review-context/diff.patch ] || { echo "::notice::prose pass: no diff to read"; exit 0; }
+
+        for f in RULES.md REVIEWER.md tools/prose-tics.sh tools/prose-passages.sh; do
+          if ! gh api "repos/ghul-lang/ghul-style/contents/$f" -H "Accept: application/vnd.github.raw" > "$P/sheet/$f"; then
+            echo "::warning::prose pass: could not fetch $f from ghul-lang/ghul-style - is ghul-style in extra-repositories?"
+            exit 0
+          fi
+        done
+        chmod +x "$P"/sheet/tools/*.sh
+
+        "$P/sheet/tools/prose-tics.sh" --patch .review-context/diff.patch > "$P/tics.txt" || true
+        "$P/sheet/tools/prose-passages.sh" --patch .review-context/diff.patch > "$P/prompt.md" 2> "$P/map.tsv" || : > "$P/prompt.md"
+
+        total=$(grep -cE '^P[0-9]+: ' "$P/prompt.md" || true)
+        read_count=$(( total < MAX_PASSAGES ? total : MAX_PASSAGES ))
+        cost=0
+        : > "$P/findings.txt"
+        if [ "$total" -gt 0 ]; then
+          sed '/^## the passages$/q' "$P/prompt.md" > "$P/head.md"
+          grep -E '^P[0-9]+: ' "$P/prompt.md" | head -n "$MAX_PASSAGES" | split -l 40 - "$P/chunk-"
+          # Each call runs in an empty directory with every tool refused, so the
+          # model reads the prompt and nothing else: not the repository, its
+          # instructions, or the pull request.
+          cold=$(mktemp -d)
+          for c in "$P"/chunk-??; do
+            { cat "$P/head.md"; echo; sed 's/$/\n/' "$c"; } > "$c.md"
+            ( cd "$cold" && timeout 120 claude -p --model "$PROSE_MODEL" --output-format json \
+                --disallowedTools "Bash Read Write Edit Glob Grep WebFetch WebSearch Task Agent Workflow NotebookEdit" \
+                < "$c.md" > "$c.json" 2> "$c.err" ) &
+          done
+          wait
+          for c in "$P"/chunk-??; do
+            if jq -e '.result' "$c.json" >/dev/null 2>&1; then
+              jq -r '.result' "$c.json" | grep -v '^reported:' >> "$P/findings.txt"
+              cost=$(jq -r --argjson a "$cost" '$a + (.total_cost_usd // 0)' "$c.json")
+            else
+              echo "::warning::prose pass: a model call failed: $(head -c 300 "$c.err")"
+            fi
+          done
+        fi
+
+        # P<n> becomes the file and line it came from; the model never saw them.
+        awk -F'\t' '
+          NR == FNR { loc[$1] = $2; next }
+          match($0, /^P[0-9]+:/) { p = substr($0, 1, RLENGTH - 1); print "- **" ((p in loc) ? loc[p] : p) "**" substr($0, RLENGTH + 1); next }
+          /^was: / { print "  - was: " substr($0, 6); next }
+          /^now: / { print "  - now: " substr($0, 6); next }
+        ' "$P/map.tsv" "$P/findings.txt" > "$P/findings.md"
+        sed -E 's/^([^:]+:[0-9]+): /- **\1** /' "$P/tics.txt" > "$P/tics.md"
+        findings=$(grep -c '^- ' "$P/findings.md" || true)
+        hits=$(grep -c '^- ' "$P/tics.md" || true)
+
+        marker='<!-- prose-pass -->'
+        existing=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+          --jq ".[] | select(.user.type == \"Bot\" and (.body // \"\" | contains(\"${marker}\"))) | .id" | tail -1)
+
+        summary="prose pass model=${PROSE_MODEL} paragraphs=${read_count}/${total} pattern-hits=${hits} findings=${findings} cost_usd=${cost}"
+        echo "::notice::${summary}"
+        echo "${summary}" >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$((findings + hits))" -eq 0 ] && [ -z "$existing" ]; then
+          exit 0
+        fi
+
+        {
+          echo "$marker"
+          echo "**Prose check (advisory).** A separate pass over the Markdown paragraphs this pull request adds: a grep for the known prose tics, then \`${PROSE_MODEL}\` reading only those paragraphs against the rule sheet in ghul-style (\`RULES.md\`). It doesn't change the review's verdict. Apply the findings that are right; a rewrite keeps the facts as the model read them, and can be wrong."
+          echo
+          if [ "$((findings + hits))" -eq 0 ]; then
+            echo "No findings on the latest content."
+          fi
+          if [ "$hits" -gt 0 ]; then
+            echo "**Pattern hits** (${hits})"
+            echo
+            cat "$P/tics.md"
+            echo
+          fi
+          if [ "$findings" -gt 0 ]; then
+            echo "**Reviewer findings** (${findings})"
+            echo
+            cat "$P/findings.md"
+            echo
+          fi
+          if [ "$total" -gt "$read_count" ]; then
+            echo "Read the first ${read_count} of ${total} paragraphs; the rest were not checked."
+          fi
+        } > "$P/comment.md"
+
+        if [ -n "$existing" ]; then
+          gh api -X PATCH "repos/${REPO}/issues/comments/${existing}" -F body=@"$P/comment.md" >/dev/null
+        else
+          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@"$P/comment.md" >/dev/null
         fi
 
     # always(), because the runs worth reading are the ones that failed or were

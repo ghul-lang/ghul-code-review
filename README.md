@@ -186,6 +186,40 @@ release notes from the squash-merge message; the other checks apply either way.
 Only the secret the resolved provider actually needs is read; the other three
 can be absent or empty.
 
+## The prose pass
+
+With `prose-review: true`, a second, separate pass reads the prose the pull
+request adds, after the review has posted:
+
+1. It fetches `RULES.md`, `REVIEWER.md`, `tools/prose-tics.sh` and
+   `tools/prose-passages.sh` from `ghul-lang/ghul-style`'s `main`. The rule
+   sheet and the patterns live there, beside `STYLE.md`, and change with it.
+2. `prose-tics.sh` greps the lines the diff adds to Markdown and text files
+   for the known tics.
+3. `prose-passages.sh` collects the Markdown paragraphs those lines belong
+   to, and the model on the resolved provider's `low` tier reads them in
+   batches of 40, one call per batch, in parallel. Each call runs in an
+   empty directory with every tool refused, so the model sees only the rule sheet
+   and the paragraphs.
+4. The pattern hits and the model's findings, each with its file and line,
+   go in one PR comment. Later runs update that comment in place, and a run
+   that finds nothing on a PR that already has one says so there.
+
+The pass is advisory. It runs with `continue-on-error`, never posts a
+review, and never changes the verdict. A pass that can't fetch the sheet or
+reach the model logs a warning and doesn't post. The step summary and a
+notice line report which model ran, how many paragraphs it read, the
+counts, and the cost.
+
+To make it blocking once its false-positive rate is known: run it before
+the review step instead of after, and seed its findings into `review.json`
+as the description check seeds its own (see 'PR description checks'). They
+then ride out in the review, and a finding requests changes like any other.
+
+Enable it if a repo's diffs carry prose a user reads. `ghul-dev` and
+`ghul-examples` have it; a repo whose only such prose is its top-level
+`README.md` gains little from a pass on every pull request.
+
 ## Fleet-wide defaults (`fleet.json`)
 
 Provider and tier are **fleet-wide by default, not per-repo**. Every run
@@ -386,6 +420,8 @@ history regardless but the PR will still need a fresh approval to merge.
 | `gh-app-id` | `""` | GitHub App id. With `gh-app-private-key`, the review posts under that App's installation identity instead of `github-actions[bot]`. |
 | `ghul-reference` | `false` | Fetch `GHUL.md` from `ghul-lang/ghul` main into the workspace root, for repos whose diffs contain ghūl source. |
 | `style-reference` | `false` | Fetch `STYLE.md` from `ghul-lang/ghul-style` main into the workspace root, for repos carrying human-facing prose or example code. Needs `gh-app-id`, and `ghul-style` in `extra-repositories`. |
+| `prose-review` | `false` | Run the advisory prose pass after the review (see 'The prose pass'). Needs `gh-app-id`, and `ghul-style` in `extra-repositories`. |
+| `prose-review-max-passages` | `160` | Most paragraphs the prose pass reads, in batches of 40 with one model call each. A larger diff has its first paragraphs read, and the comment says how many were left. |
 | `dependency-fast-path` | `true` | Approve a dependency bot's version-only change without running the model (see 'When the model is not run'). Turn off for a repo that judges its own bumps or wants every change read. |
 | `maintainer-review` | `false` | Let the review brief name changes that need the maintainer: such a change gets a request-changes review saying so, never an approval, however routine it looks. Off, the prompt says nothing about it, so no other repo's review holds a PR that way. |
 | `extra-repositories` | `""` | Additional repository names (same owner) the App token should reach, for prompts that read a file from a sibling repo. The calling repository is always included. |
