@@ -151,7 +151,7 @@ on:
       claude-version:
         description: "Claude CLI version to install on the runner."
         type: string
-        default: "2.1.221"
+        default: "2.1.341"
       job-timeout-minutes:
         description: "Outer job timeout-minutes (belt-and-braces on top of the idle and deadline watchdogs)."
         type: number
@@ -195,16 +195,17 @@ on:
         default: false
       prose-review:
         description: >-
-          Run an advisory prose pass after the review: a grep for the known
-          prose tics, then one low-tier model call that sees only the Markdown
-          paragraphs the PR adds and the rule sheet (RULES.md, REVIEWER.md)
-          from ghul-lang/ghul-style. Its findings go in one PR comment, updated
-          in place on later runs, and never change the review's verdict.
+          Run a prose pass before the review: a grep for the known prose tics,
+          whose hits become findings that request changes, then a low-tier
+          model that sees only the paragraphs the PR adds and the rule sheet
+          (RULES.md, REVIEWER.md) from ghul-lang/ghul-style. Its findings go
+          to the reviewer as candidates to confirm or drop. The pass posts
+          nothing itself.
           Requires gh-app-id, and ghul-style named in extra-repositories.
         type: boolean
         default: false
       prose-review-max-passages:
-        description: "Most paragraphs the prose pass reads, in batches of 40, one model call each; a larger diff has its first paragraphs read and the comment says how many were left."
+        description: "Most paragraphs the prose pass reads, in batches of 40, one model call each; a larger diff has its first paragraphs read and the step summary says how many were left."
         type: number
         default: 160
       extra-repositories:
@@ -881,9 +882,9 @@ jobs:
         # failure, or a tier name fleet.json hasn't been given a model for.
         fallback_model() {
           case "$1:$2" in
-            anthropic:high)    echo claude-opus-5 ;;
-            anthropic:medium)  echo claude-sonnet-5 ;;
-            anthropic:low)     echo claude-haiku-4-5 ;;
+            anthropic:high)    echo claude-opus-5-5 ;;
+            anthropic:medium)  echo claude-sonnet-5-5 ;;
+            anthropic:low)     echo claude-haiku-5-5 ;;
             qwen:high)         echo qwen3.8-max ;;
             qwen:medium)       echo qwen3.7-max ;;
             qwen:low)          echo qwen3.6-flash ;;
@@ -954,6 +955,113 @@ jobs:
       run: |
         curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_VERSION"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    # A pass over the prose the pull request adds, run before the review and
+    # apart from it, so that it reads only that prose against a one-page rule
+    # sheet: a review of the whole diff reads prose with the code and the
+    # references competing for its attention, and in practice passed most of
+    # the sentence-shape problems the sheet names. It posts nothing itself.
+    # Pattern hits go into review.json as findings, as the description checks'
+    # do, so they block without anyone judging them. A small model's findings
+    # go to the reviewer as candidates, to confirm or drop with the sentence
+    # in front of it.
+    - name: Prose pass
+      id: prose
+      if: inputs.prose-review && steps.human_approval.outputs.found != 'true' && steps.dependency_only.outputs.match != 'true' && steps.content_changed.outputs.skip != 'true'
+      continue-on-error: true
+      timeout-minutes: 4
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        MAX_PASSAGES: ${{ inputs.prose-review-max-passages }}
+      run: |
+        set -uo pipefail
+        echo "hits=0" >> "$GITHUB_OUTPUT"
+        P="$PWD/.review-context/prose"
+        mkdir -p "$P/sheet/tools"
+        [ -f .review-context/diff.patch ] || { echo "::notice::prose pass: no diff to read"; exit 0; }
+
+        for f in RULES.md REVIEWER.md tools/prose-tics.sh tools/prose-passages.sh; do
+          if ! gh api "repos/ghul-lang/ghul-style/contents/$f" -H "Accept: application/vnd.github.raw" > "$P/sheet/$f"; then
+            echo "::warning::prose pass: could not fetch $f from ghul-lang/ghul-style - is ghul-style in extra-repositories?"
+            exit 0
+          fi
+        done
+        chmod +x "$P"/sheet/tools/*.sh
+
+        "$P/sheet/tools/prose-tics.sh" --patch .review-context/diff.patch > "$P/tics.txt" || true
+        "$P/sheet/tools/prose-passages.sh" --patch .review-context/diff.patch > "$P/prompt.md" 2> "$P/map.tsv" || : > "$P/prompt.md"
+
+        total=$(grep -cE '^P[0-9]+: ' "$P/prompt.md" || true)
+        read_count=$(( total < MAX_PASSAGES ? total : MAX_PASSAGES ))
+        cost=0
+        : > "$P/findings.txt"
+        if [ "$total" -gt 0 ]; then
+          sed '/^## the passages$/q' "$P/prompt.md" > "$P/head.md"
+          grep -E '^P[0-9]+: ' "$P/prompt.md" | head -n "$MAX_PASSAGES" | split -l 40 - "$P/chunk-"
+          # Each call runs in an empty directory with every tool refused, so the
+          # model reads the prompt and nothing else: not the repository, its
+          # instructions, or the pull request.
+          cold=$(mktemp -d)
+          for c in "$P"/chunk-??; do
+            { cat "$P/head.md"; echo; sed 's/$/\n/' "$c"; } > "$c.md"
+            ( cd "$cold" && timeout 120 claude -p --model "$PROSE_MODEL" --output-format json \
+                --disallowedTools "Bash Read Write Edit Glob Grep WebFetch WebSearch Task Agent Workflow NotebookEdit" \
+                < "$c.md" > "$c.json" 2> "$c.err" ) &
+          done
+          wait
+          for c in "$P"/chunk-??; do
+            if jq -e '.result' "$c.json" >/dev/null 2>&1; then
+              jq -r '.result' "$c.json" | grep -v '^reported:' >> "$P/findings.txt"
+              cost=$(jq -r --argjson a "$cost" '$a + (.total_cost_usd // 0)' "$c.json")
+            else
+              echo "::warning::prose pass: a model call failed: $(head -c 300 "$c.err")"
+            fi
+          done
+        fi
+
+        # P<n> becomes the file and line of the paragraph it came from; the
+        # model never saw them.
+        awk -F'\t' '
+          NR == FNR { loc[$1] = $2; next }
+          match($0, /^P[0-9]+:/) { p = substr($0, 1, RLENGTH - 1); print "- " ((p in loc) ? loc[p] : p) ":" substr($0, RLENGTH + 1); next }
+          /^was: / { print "  was: " substr($0, 6); next }
+          /^now: / { print "  now: " substr($0, 6); next }
+        ' "$P/map.tsv" "$P/findings.txt" > "$P/candidates.md"
+        candidates=$(grep -c '^- ' "$P/candidates.md" || true)
+        [ "$candidates" -gt 0 ] || rm -f "$P/candidates.md"
+
+        # Every hit is on a line the diff adds, so each one anchors inline.
+        jq -Rn '[inputs
+                 | capture("^(?<path>[^:]+):(?<line>[0-9]+): (?<rule>.+?): (?<text>.*)$")
+                 | {path, line: (.line | tonumber),
+                    body: ("**Prose** (" + .rule + "): `" + (.text | gsub("`"; "'"'"'")) + "`\n\nFrom the pattern check against ghul-style'"'"'s `RULES.md`; `STYLE.md` has the rewrites. Reply here if this use is right.")}]' \
+          < "$P/tics.txt" > "$P/hits.json"
+        hits=$(jq length "$P/hits.json")
+        echo "hits=${hits}" >> "$GITHUB_OUTPUT"
+
+        if [ "$hits" -gt 0 ]; then
+          note="**${hits} prose finding(s)** from the pattern check, on lines this pull request adds."
+          if [ -f review.json ]; then
+            jq --slurpfile h "$P/hits.json" --arg n "$note" \
+              '.comments = ((.comments // []) + $h[0]) | .body = ((.body // "") + "\n\n" + $n) | .event = "REQUEST_CHANGES"' \
+              review.json > "$P/review.json" && mv "$P/review.json" review.json
+          else
+            jq -n --slurpfile h "$P/hits.json" --arg n "$note" \
+              '{event: "REQUEST_CHANGES", body: $n, comments: $h[0]}' > review.json
+          fi
+        fi
+
+        summary="prose pass model=${PROSE_MODEL} paragraphs=${read_count}/${total} pattern-hits=${hits} candidates=${candidates} cost_usd=${cost}"
+        echo "::notice::${summary}"
+        {
+          echo "### Prose pass"
+          echo
+          echo "${summary}"
+          echo
+          [ "$hits" -eq 0 ] || { echo "Pattern hits, seeded into review.json:"; echo; sed 's/^/- /' "$P/tics.txt"; echo; }
+          [ "$candidates" -eq 0 ] || { echo "Candidates for the reviewer:"; echo; cat "$P/candidates.md"; echo; }
+        } >> "$GITHUB_STEP_SUMMARY"
 
     - name: Run review with live progress and heartbeat watchdog
       if: steps.human_approval.outputs.found != 'true' && steps.dependency_only.outputs.match != 'true' && steps.content_changed.outputs.skip != 'true'
@@ -1133,7 +1241,7 @@ jobs:
         - Do NOT use 'gh pr comment' — that creates an issue comment, not a review.
         - The working directory (e.g. /home/runner/work/<repo>/<repo>) is writeable — Write the JSON there. /tmp is NOT writeable.
         - JSON 'body' fields can contain markdown (including '# headings') — the '#'-at-line-start guard only applies to command-line --body arguments, not to file contents POSTed via --input.
-        - review.json may already exist when you start. If it does, it holds findings from the mechanical description checks, which have already run - they are correct, they are not yours to re-judge, and they must survive into whatever you post. Add your own findings to its 'comments' array, leave its 'body' text in place (append to it if you have cross-cutting commentary of your own), and keep the event REQUEST_CHANGES. Do NOT approve when that file exists, even if the diff itself is clean: the description ships as the commit message, and approving would ship it uncorrected.
+        - review.json may already exist when you start. If it does, it holds findings from the mechanical checks - the description checks, and on some repositories a pattern check on the prose the diff adds - which have already run. They are correct, they are not yours to re-judge, and they must survive into whatever you post. Add your own findings to its 'comments' array, leave its 'body' text in place (append to it if you have cross-cutting commentary of your own), and keep the event REQUEST_CHANGES. Do NOT approve when that file exists, even if the diff itself is clean: the description ships as the commit message and the prose ships to readers, and approving would ship what those checks found uncorrected.
         - Do not spend a finding of your own on anything those checks already cover - headings, footers, session URLs, trailers, local test results, internal labels, private references, a first line repeating the title, a missing section, an over-long intro. What is left for you is the part a grep cannot see: whether the description describes what the diff actually does, and whether an intro is written for the right reader.
         - Name the file 'review.json', in the working directory, and write it as soon as you have your first surviving finding — then rewrite it as each further one survives. If this run is killed before it posts (watchdog, job timeout, a stalled provider), whatever is in that file at that moment is posted on your behalf as a partial review; anything you were holding in your head is lost. Writing it once at the end throws that away for nothing.
         - Put this marker on its own line at the end of the review 'body', in both the approve and the request-changes case, with the value exactly as given:
@@ -1205,6 +1313,17 @@ jobs:
         - This repository's review brief names changes that need the maintainer's own review. For such a change, post REQUEST_CHANGES with one finding that names the area and says the change needs the maintainer's review. Do not approve it, however clean or routine it looks.
         - That finding is exempt from the 80 bar and from the rule that a routine mechanical change is approved. It is not a judgement that the change is wrong: it is the correct outcome, and branch protection then holds the pull request until the maintainer has read it.
         - When you are unsure whether a change touches one of those areas, treat it as touching it."
+        fi
+
+        if [ -s .review-context/prose/candidates.md ]; then
+          FULL_PROMPT="$FULL_PROMPT
+
+        Prose candidates:
+        - A separate pass read the prose this diff adds against the rule sheet in .review-context/prose/sheet/RULES.md and proposed the candidates in .review-context/prose/candidates.md. Each gives a file and the line its paragraph starts on, the rule, the sentence as written ('was') and a rewrite ('now'). A small model wrote them reading each paragraph alone, without the page around it, so some are wrong.
+        - Read each candidate with the sentence in front of it, in the file. Confirm it if the sentence breaks the rule as the sheet states it and the rewrite, or a better one of your own, keeps what the sentence says. Drop it if the sentence is right as written, if it is not prose a reader sees, or if the rewrite changes a fact.
+        - A confirmed candidate is an ordinary finding: an inline comment on the line that holds the sentence, naming the rule and giving the rewrite, and the review requests changes.
+        - A dropped candidate gets no mention. If you drop them all, say nothing about prose: candidates alone are no reason to withhold approval.
+        - The pattern findings already in review.json are not candidates. Leave them as they are, and drop a candidate that one of them already covers."
         fi
 
         for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
@@ -1311,20 +1430,20 @@ jobs:
         exit 1
 
     # The model does the posting, so nothing upstream can force what it
-    # posts. When the description checks found something, an approval is a
-    # wrong answer that ships a bad commit message - and with auto-merge armed
-    # it ships it immediately. This is the check that the seeded findings
-    # actually reached the pull request, and the correction when they did not.
+    # posts. When the description checks or the prose pattern check found
+    # something, an approval is a wrong answer that ships it - and with
+    # auto-merge armed it ships it immediately. This is the check that the
+    # seeded findings actually reached the pull request, and the correction
+    # when they did not.
     #
     # success() rather than always(): a failed run is the salvage step's case,
     # and that step posts the seeded findings itself.
-    - name: Make sure the description findings were posted
-      if: success() && steps.description.outputs.count != '' && steps.description.outputs.count != '0'
+    - name: Make sure the mechanical findings were posted
+      if: success() && ((steps.description.outputs.count != '' && steps.description.outputs.count != '0') || (steps.prose.outputs.hits != '' && steps.prose.outputs.hits != '0'))
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         PR_NUMBER: ${{ env.PR_NUMBER }}
         REPO: ${{ github.repository }}
-        COUNT: ${{ steps.description.outputs.count }}
       run: |
         set -uo pipefail
 
@@ -1336,16 +1455,33 @@ jobs:
           exit 0
         fi
 
-        echo "::warning::the review posted '${latest}' despite ${COUNT} description finding(s) - posting them separately"
-        jq -Rs --arg n "$COUNT" \
-          '{event: "REQUEST_CHANGES",
-            body: ("**" + $n + " finding(s) on the PR description**, from the mechanical checks.\n\n"
+        echo "::warning::the review posted '${latest}' despite the mechanical findings - posting them separately"
+        body=""
+        if [ -s .review-context/description-findings.txt ]; then
+          body=$(jq -Rrs '"**" + (split("\n") | map(select(length > 0)) | length | tostring) + " finding(s) on the PR description**, from the mechanical checks.\n\n"
                    + (split("\n") | map(select(length > 0)) | map("- " + .) | join("\n"))
-                   + "\n\nThe description becomes the squash-merge commit message and the changelog entry, so it ships permanently.")}' \
-          < .review-context/description-findings.txt > description-review.json
-        gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" -X POST --input description-review.json >/dev/null \
-          && echo "::notice::posted the description findings the review left out" \
-          || echo "::warning::could not post the description findings"
+                   + "\n\nThe description becomes the squash-merge commit message and the changelog entry, so it ships permanently."' \
+            < .review-context/description-findings.txt)
+        fi
+        hits='[]'
+        [ -s .review-context/prose/hits.json ] && hits=$(cat .review-context/prose/hits.json)
+        n=$(echo "$hits" | jq length)
+        [ "$n" -eq 0 ] || body="${body:+$body
+
+        }**${n} prose finding(s)** from the pattern check, on lines this pull request adds."
+        jq -n --arg b "$body" --argjson c "$hits" '{event: "REQUEST_CHANGES", body: $b, comments: $c}' > mechanical-review.json
+
+        if gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" -X POST --input mechanical-review.json >/dev/null; then
+          echo "::notice::posted the mechanical findings the review left out"
+        else
+          # An inline comment the endpoint will not anchor rejects the whole
+          # POST, so the second try carries every finding in the body.
+          jq '{event, body: (.body + "\n\n" + (.comments | map("- **" + .path + ":" + (.line | tostring) + "** " + .body) | join("\n\n")))}' \
+            mechanical-review.json > mechanical-review-body.json
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" -X POST --input mechanical-review-body.json >/dev/null \
+            && echo "::notice::posted the mechanical findings the review left out, in the body" \
+            || echo "::warning::could not post the mechanical findings"
+        fi
 
     # A killed run - idle watchdog, job timeout, provider stall - otherwise
     # posts nothing at all, and the review is a total loss: the check fails
@@ -1401,120 +1537,6 @@ jobs:
           gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" -X POST --input review-salvaged-body.json \
             && echo "::notice::salvaged a partial review as a body-only review" \
             || echo "::warning::salvage failed — the run posted nothing"
-        fi
-
-    # An advisory second pass over the prose the pull request adds, separate
-    # from the review so that it reads only that prose against a one-page rule
-    # sheet. A review of the whole diff reads prose with the code and the
-    # references competing for its attention, and in practice passed most of
-    # the sentence-shape problems the sheet names. The pass never changes the
-    # review's verdict: its findings go in one comment, updated in place.
-    - name: Prose pass (advisory)
-      if: ${{ inputs.prose-review && !cancelled() && steps.provider.outcome == 'success' }}
-      continue-on-error: true
-      timeout-minutes: 3
-      shell: bash
-      env:
-        GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-        PR_NUMBER: ${{ env.PR_NUMBER }}
-        REPO: ${{ github.repository }}
-        MAX_PASSAGES: ${{ inputs.prose-review-max-passages }}
-      run: |
-        set -uo pipefail
-        P="$PWD/.review-context/prose"
-        mkdir -p "$P/sheet/tools"
-        [ -f .review-context/diff.patch ] || { echo "::notice::prose pass: no diff to read"; exit 0; }
-
-        for f in RULES.md REVIEWER.md tools/prose-tics.sh tools/prose-passages.sh; do
-          if ! gh api "repos/ghul-lang/ghul-style/contents/$f" -H "Accept: application/vnd.github.raw" > "$P/sheet/$f"; then
-            echo "::warning::prose pass: could not fetch $f from ghul-lang/ghul-style - is ghul-style in extra-repositories?"
-            exit 0
-          fi
-        done
-        chmod +x "$P"/sheet/tools/*.sh
-
-        "$P/sheet/tools/prose-tics.sh" --patch .review-context/diff.patch > "$P/tics.txt" || true
-        "$P/sheet/tools/prose-passages.sh" --patch .review-context/diff.patch > "$P/prompt.md" 2> "$P/map.tsv" || : > "$P/prompt.md"
-
-        total=$(grep -cE '^P[0-9]+: ' "$P/prompt.md" || true)
-        read_count=$(( total < MAX_PASSAGES ? total : MAX_PASSAGES ))
-        cost=0
-        : > "$P/findings.txt"
-        if [ "$total" -gt 0 ]; then
-          sed '/^## the passages$/q' "$P/prompt.md" > "$P/head.md"
-          grep -E '^P[0-9]+: ' "$P/prompt.md" | head -n "$MAX_PASSAGES" | split -l 40 - "$P/chunk-"
-          # Each call runs in an empty directory with every tool refused, so the
-          # model reads the prompt and nothing else: not the repository, its
-          # instructions, or the pull request.
-          cold=$(mktemp -d)
-          for c in "$P"/chunk-??; do
-            { cat "$P/head.md"; echo; sed 's/$/\n/' "$c"; } > "$c.md"
-            ( cd "$cold" && timeout 120 claude -p --model "$PROSE_MODEL" --output-format json \
-                --disallowedTools "Bash Read Write Edit Glob Grep WebFetch WebSearch Task Agent Workflow NotebookEdit" \
-                < "$c.md" > "$c.json" 2> "$c.err" ) &
-          done
-          wait
-          for c in "$P"/chunk-??; do
-            if jq -e '.result' "$c.json" >/dev/null 2>&1; then
-              jq -r '.result' "$c.json" | grep -v '^reported:' >> "$P/findings.txt"
-              cost=$(jq -r --argjson a "$cost" '$a + (.total_cost_usd // 0)' "$c.json")
-            else
-              echo "::warning::prose pass: a model call failed: $(head -c 300 "$c.err")"
-            fi
-          done
-        fi
-
-        # P<n> becomes the file and line it came from; the model never saw them.
-        awk -F'\t' '
-          NR == FNR { loc[$1] = $2; next }
-          match($0, /^P[0-9]+:/) { p = substr($0, 1, RLENGTH - 1); print "- **" ((p in loc) ? loc[p] : p) "**" substr($0, RLENGTH + 1); next }
-          /^was: / { print "  - was: " substr($0, 6); next }
-          /^now: / { print "  - now: " substr($0, 6); next }
-        ' "$P/map.tsv" "$P/findings.txt" > "$P/findings.md"
-        sed -E 's/^([^:]+:[0-9]+): /- **\1** /' "$P/tics.txt" > "$P/tics.md"
-        findings=$(grep -c '^- ' "$P/findings.md" || true)
-        hits=$(grep -c '^- ' "$P/tics.md" || true)
-
-        marker='<!-- prose-pass -->'
-        existing=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
-          --jq ".[] | select(.user.type == \"Bot\" and (.body // \"\" | contains(\"${marker}\"))) | .id" | tail -1)
-
-        summary="prose pass model=${PROSE_MODEL} paragraphs=${read_count}/${total} pattern-hits=${hits} findings=${findings} cost_usd=${cost}"
-        echo "::notice::${summary}"
-        echo "${summary}" >> "$GITHUB_STEP_SUMMARY"
-
-        if [ "$((findings + hits))" -eq 0 ] && [ -z "$existing" ]; then
-          exit 0
-        fi
-
-        {
-          echo "$marker"
-          echo "**Prose check (advisory).** A separate pass over the Markdown paragraphs this pull request adds: a grep for the known prose tics, then \`${PROSE_MODEL}\` reading only those paragraphs against the rule sheet in ghul-style (\`RULES.md\`). It doesn't change the review's verdict. Apply the findings that are right; a rewrite keeps the facts as the model read them, and can be wrong."
-          echo
-          if [ "$((findings + hits))" -eq 0 ]; then
-            echo "No findings on the latest content."
-          fi
-          if [ "$hits" -gt 0 ]; then
-            echo "**Pattern hits** (${hits})"
-            echo
-            cat "$P/tics.md"
-            echo
-          fi
-          if [ "$findings" -gt 0 ]; then
-            echo "**Reviewer findings** (${findings})"
-            echo
-            cat "$P/findings.md"
-            echo
-          fi
-          if [ "$total" -gt "$read_count" ]; then
-            echo "Read the first ${read_count} of ${total} paragraphs; the rest were not checked."
-          fi
-        } > "$P/comment.md"
-
-        if [ -n "$existing" ]; then
-          gh api -X PATCH "repos/${REPO}/issues/comments/${existing}" -F body=@"$P/comment.md" >/dev/null
-        else
-          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@"$P/comment.md" >/dev/null
         fi
 
     # always(), because the runs worth reading are the ones that failed or were

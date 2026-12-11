@@ -4,9 +4,9 @@
   "tier": "medium",
   "models": {
     "anthropic": {
-      "high": "claude-opus-5",
-      "medium": "claude-sonnet-5",
-      "low": "claude-haiku-4-5"
+      "high": "claude-opus-5-5",
+      "medium": "claude-sonnet-5-5",
+      "low": "claude-haiku-5-5"
     },
     "qwen": {
       "high": "qwen3.8-max",
