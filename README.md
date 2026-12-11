@@ -186,6 +186,41 @@ release notes from the squash-merge message; the other checks apply either way.
 Only the secret the resolved provider actually needs is read; the other three
 can be absent or empty.
 
+## The prose pass
+
+With `prose-review: true`, a separate pass reads the prose the pull request
+adds before the review starts, and hands the review what it found:
+
+1. It fetches `RULES.md`, `REVIEWER.md`, `tools/prose-tics.sh` and
+   `tools/prose-passages.sh` from `ghul-lang/ghul-style`'s `main`. The rule
+   sheet and the patterns live there, beside `STYLE.md`, and change with it.
+2. `prose-tics.sh` greps the lines the diff adds to Markdown, Vue and text
+   files for the known tics. Each hit becomes an inline finding in
+   `review.json`, the way the description checks seed theirs (see 'PR
+   description checks'), so the review requests changes for every hit without anyone
+   judging it. If a hit is wrong, the author replies to it like any other finding.
+3. `prose-passages.sh` collects the paragraphs those lines belong to, and
+   the model on the resolved provider's `low` tier reads them in batches of
+   40, one call per batch, in parallel. Each call runs in an empty directory
+   with every tool refused, so the model sees only the rule sheet and the
+   paragraphs.
+4. The model's findings go to the review as candidates, in
+   `.review-context/prose/candidates.md`. The reviewer reads each one with
+   the sentence in front of it and confirms or drops it. A confirmed
+   candidate is an ordinary finding and the review requests changes; if the
+   reviewer drops them all, the review doesn't mention prose.
+
+The pass doesn't post anything itself: one bot account posts every review,
+and a later approval from the same account would cancel a separate one. If the
+pass can't fetch the sheet or reach the model, it logs a warning and the
+review runs without it. The step summary lists the hits and the candidates,
+and a notice line reports the model, how many paragraphs it read, the
+counts and the cost.
+
+Enable it if a repo's diffs carry prose a user reads. `ghul-dev` and
+`ghul-examples` have it; a repo whose only such prose is its top-level
+`README.md` gains little from a pass on every pull request.
+
 ## Fleet-wide defaults (`fleet.json`)
 
 Provider and tier are **fleet-wide by default, not per-repo**. Every run
@@ -198,7 +233,7 @@ unauthenticated raw fetch, since this repo is public — for the live default
   "provider": "anthropic",
   "tier": "medium",
   "models": {
-    "anthropic": { "high": "claude-opus-5", "medium": "claude-sonnet-5", "low": "claude-haiku-4-5" },
+    "anthropic": { "high": "claude-opus-5-5", "medium": "claude-sonnet-5-5", "low": "claude-haiku-5-5" },
     "qwen": { "high": "qwen3.8-max", "medium": "qwen3.7-max", "low": "qwen3.6-flash" },
     "openrouter": { "high": "z-ai/glm-5.3", "medium": "z-ai/glm-5.3-flash", "low": "z-ai/glm-5.3-flash" },
     "zai": { "high": "glm-5.3", "medium": "glm-5.3-flash", "low": "glm-5.3-flash" }
@@ -381,11 +416,13 @@ history regardless but the PR will still need a fresh approval to merge.
 | `post-findings-after-minutes` | `4` | Working budget for the review: post by this point, whatever depth was reached. Pushed into the model's context as a remaining duration after every tool call — see 'The time budget'. |
 | `hard-stop-grace-seconds` | `90` | Extra time after that budget before the run is killed outright. Whatever `review.json` holds at that moment is posted as a partial review. |
 | `transcript-retention-days` | `14` | Retention for the uploaded transcript. |
-| `claude-version` | `2.1.221` | Claude CLI version installed on the runner. |
+| `claude-version` | `2.1.341` | Claude CLI version installed on the runner. |
 | `job-timeout-minutes` | `8` | Outer cap on the whole job. A backstop for a wedged run, not the working budget — a run that reaches it is killed and posts nothing, because the salvage step never runs. |
 | `gh-app-id` | `""` | GitHub App id. With `gh-app-private-key`, the review posts under that App's installation identity instead of `github-actions[bot]`. |
 | `ghul-reference` | `false` | Fetch `GHUL.md` from `ghul-lang/ghul` main into the workspace root, for repos whose diffs contain ghūl source. |
 | `style-reference` | `false` | Fetch `STYLE.md` from `ghul-lang/ghul-style` main into the workspace root, for repos carrying human-facing prose or example code. Needs `gh-app-id`, and `ghul-style` in `extra-repositories`. |
+| `prose-review` | `false` | Run the prose pass before the review; its pattern hits request changes, and the reviewer confirms or drops its other findings (see 'The prose pass'). Needs `gh-app-id`, and `ghul-style` in `extra-repositories`. |
+| `prose-review-max-passages` | `160` | Most paragraphs the prose pass reads, in batches of 40 with one model call each. A larger diff has its first paragraphs read, and the step summary says how many were left. |
 | `dependency-fast-path` | `true` | Approve a dependency bot's version-only change without running the model (see 'When the model is not run'). Turn off for a repo that judges its own bumps or wants every change read. |
 | `maintainer-review` | `false` | Let the review brief name changes that need the maintainer: such a change gets a request-changes review saying so, never an approval, however routine it looks. Off, the prompt says nothing about it, so no other repo's review holds a PR that way. |
 | `extra-repositories` | `""` | Additional repository names (same owner) the App token should reach, for prompts that read a file from a sibling repo. The calling repository is always included. |
