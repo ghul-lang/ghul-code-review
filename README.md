@@ -198,7 +198,12 @@ adds before the review starts, and hands the review what it found:
    files for the known tics. Each hit becomes an inline finding in
    `review.json`, the way the description checks seed theirs (see 'PR
    description checks'), so the review requests changes for every hit without anyone
-   judging it. If a hit is wrong, the author replies to it like any other finding.
+   judging it. If a hit is wrong (a quoted bad example, say), the author
+   replies to the finding and re-runs the review by dispatching the
+   caller's workflow (`gh workflow run review.yml -f pull-request-number=N`):
+   a reply doesn't change the reviewed content, so only a dispatched run
+   reviews it again. From then on that hit goes to the reviewer as a
+   candidate with the reply, and the reviewer drops it if the reply holds.
 3. `prose-passages.sh` collects the paragraphs those lines belong to, and
    the model on the resolved provider's `low` tier reads them in batches of
    40, one call per batch, in parallel. Each call runs in an empty directory
