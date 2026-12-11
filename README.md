@@ -197,8 +197,8 @@ adds before the review starts, and hands the review what it found:
 2. `prose-tics.sh` greps the lines the diff adds to Markdown, Vue and text
    files for the known tics. Each hit becomes an inline finding in
    `review.json`, the way the description checks seed theirs (see 'PR
-   description checks'), so a hit requests changes without anyone judging
-   it. If a hit is wrong, the author replies to it like any other finding.
+   description checks'), so the review requests changes for every hit without anyone
+   judging it. If a hit is wrong, the author replies to it like any other finding.
 3. `prose-passages.sh` collects the paragraphs those lines belong to, and
    the model on the resolved provider's `low` tier reads them in batches of
    40, one call per batch, in parallel. Each call runs in an empty directory
@@ -210,8 +210,8 @@ adds before the review starts, and hands the review what it found:
    candidate is an ordinary finding and the review requests changes; if the
    reviewer drops them all, the review doesn't mention prose.
 
-The pass posts nothing itself: one bot account posts every review, and a
-later approval from the same account would cancel a separate one. If the
+The pass doesn't post anything itself: one bot account posts every review,
+and a later approval from the same account would cancel a separate one. If the
 pass can't fetch the sheet or reach the model, it logs a warning and the
 review runs without it. The step summary lists the hits and the candidates,
 and a notice line reports the model, how many paragraphs it read, the

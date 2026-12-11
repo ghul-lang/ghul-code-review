@@ -199,8 +199,8 @@ on:
           whose hits become findings that request changes, then a low-tier
           model that sees only the paragraphs the PR adds and the rule sheet
           (RULES.md, REVIEWER.md) from ghul-lang/ghul-style. Its findings go
-          to the reviewer as candidates to confirm or drop. The pass posts
-          nothing itself.
+          to the reviewer as candidates to confirm or drop. The pass doesn't
+          post anything itself.
           Requires gh-app-id, and ghul-style named in extra-repositories.
         type: boolean
         default: false
