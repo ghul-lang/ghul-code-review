@@ -369,7 +369,7 @@ jobs:
 
         gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" > .review-context/comments.json
         gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews"   > .review-context/reviews.json
-        gh api "repos/${REPO}/pulls/${PR_NUMBER}/comments"  > .review-context/review-comments.json
+        gh api "repos/${REPO}/pulls/${PR_NUMBER}/comments?per_page=100"  > .review-context/review-comments.json
 
         # The reviewer is re-run on every push and each run is a fresh context,
         # so what it reads is the whole diff again with nothing marking which
@@ -1035,8 +1035,32 @@ jobs:
         jq -Rn '[inputs
                  | capture("^(?<path>[^:]+):(?<line>[0-9]+): (?<rule>.+?): (?<text>.*)$")
                  | {path, line: (.line | tonumber),
-                    body: ("**Prose** (" + .rule + "): `" + (.text | gsub("`"; "'"'"'")) + "`\n\nFrom the pattern check against ghul-style'"'"'s `RULES.md`; `STYLE.md` has the rewrites. Reply here if this use is right.")}]' \
+                    body: ("**Prose** (" + .rule + "): `" + (.text | gsub("`"; "'"'"'")) + "`\n\nFrom the pattern check against ghul-style'"'"'s `RULES.md`; `STYLE.md` has the rewrites. If this use is right, reply here and say why: the next review weighs the reply instead of blocking on it again.")}]' \
           < "$P/tics.txt" > "$P/hits.json"
+        # A hit the PR author has answered on an earlier round goes to the
+        # reviewer as a candidate, with the answer, instead of blocking again:
+        # the grep can't tell a tic from a deliberately quoted example, and a
+        # hit nobody can clear would hold the pull request for good. A hit is
+        # matched to its earlier finding by path and first line.
+        author=$(jq -r '.author.login // "" | if startswith("app/") then .[4:] + "[bot]" else . end' .review-context/pr.json)
+        jq --arg a "$author" --slurpfile rc .review-context/review-comments.json '
+          ($rc[0] // []) as $c
+          | map(. as $h
+                | ($h.body | split("\n")[0]) as $head
+                | [$c[] | select(.in_reply_to_id == null and .path == $h.path and ((.body // "") | split("\n")[0]) == $head) | .id] as $ids
+                | . + {replies: [$c[] | select(.in_reply_to_id != null and (.in_reply_to_id as $r | $ids | index($r)) and .user.login == $a) | .body]})' \
+          "$P/hits.json" > "$P/hits-all.json"
+        jq 'map(select(.replies | length == 0) | del(.replies))' "$P/hits-all.json" > "$P/hits.json"
+        jq -r 'map(select(.replies | length > 0))[]
+               | "- " + .path + ":" + (.line | tostring) + ": pattern hit, answered by the author: " + (.body | split("\n")[0])
+                 + "\n  author: " + (.replies | join(" / ") | gsub("\n"; " "))' \
+          "$P/hits-all.json" > "$P/answered.md"
+        answered=$(jq 'map(select(.replies | length > 0)) | length' "$P/hits-all.json")
+        if [ "$answered" -gt 0 ]; then
+          cat "$P/answered.md" >> "$P/candidates.md"
+          candidates=$((candidates + answered))
+        fi
+
         hits=$(jq length "$P/hits.json")
         echo "hits=${hits}" >> "$GITHUB_OUTPUT"
 
@@ -1323,7 +1347,8 @@ jobs:
         - Read each candidate with the sentence in front of it, in the file. Confirm it if the sentence breaks the rule as the sheet states it and the rewrite, or a better one of your own, keeps what the sentence says. Drop it if the sentence is right as written, if it is not prose a reader sees, or if the rewrite changes a fact.
         - A confirmed candidate is an ordinary finding: an inline comment on the line that holds the sentence, naming the rule and giving the rewrite, and the review requests changes.
         - A dropped candidate gets no mention. If you drop them all, say nothing about prose: candidates alone are no reason to withhold approval.
-        - The pattern findings already in review.json are not candidates. Leave them as they are, and drop a candidate that one of them already covers."
+        - The pattern findings already in review.json are not candidates. Leave them as they are, and drop a candidate that one of them already covers.
+        - A candidate marked 'pattern hit, answered by the author' is a pattern finding from an earlier round that the author replied to, with the reply after it. Judge it as you would any finding the author has disputed: confirm it if the sentence still breaks the rule and the reply doesn't hold, for instance if the phrase isn't a quoted example or a term the page needs. Drop it if the reply holds."
         fi
 
         for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
