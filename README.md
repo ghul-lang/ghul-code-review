@@ -214,7 +214,7 @@ counts, and the cost.
 To make it blocking once its false-positive rate is known: run it before
 the review step instead of after, and seed its findings into `review.json`
 as the description check seeds its own (see 'PR description checks'). They
-then ride out in the review, and a finding requests changes like any other.
+then go out in the review, and a finding requests changes like any other.
 
 Enable it if a repo's diffs carry prose a user reads. `ghul-dev` and
 `ghul-examples` have it; a repo whose only such prose is its top-level
