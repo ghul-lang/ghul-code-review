@@ -293,7 +293,7 @@ jobs:
 
     - name: Fetch GHUL.md language reference
       if: ${{ inputs.ghul-reference }}
-      run: curl -fsSL https://raw.githubusercontent.com/ghul-lang/ghul/main/GHUL.md -o GHUL.md
+      run: curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://raw.githubusercontent.com/ghul-lang/ghul/main/GHUL.md -o GHUL.md
 
     # ghul-style is private, so this needs the App token widened to reach it.
     # Doing it here rather than from the prompt because the CLI's write guard
@@ -303,7 +303,14 @@ jobs:
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
       run: |
-        gh api repos/ghul-lang/ghul-style/contents/STYLE.md -H "Accept: application/vnd.github.raw" > STYLE.md
+        for attempt in 1 2 3 4 5; do
+          if gh api repos/ghul-lang/ghul-style/contents/STYLE.md -H "Accept: application/vnd.github.raw" > STYLE.md; then
+            exit 0
+          fi
+          [ "$attempt" = 5 ] || sleep 5
+        done
+        echo "::error::could not fetch STYLE.md from ghul-lang/ghul-style after 5 attempts"
+        exit 1
 
     - name: Pre-fetch PR context
       if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
@@ -867,7 +874,7 @@ jobs:
         # fetch works because this repo is public - editing fleet.json on
         # main and pushing is the single switch that moves every consumer
         # repo's next review run, with no per-repo commit or variable.
-        FLEET_JSON=$(curl -fsSL --max-time 10 https://raw.githubusercontent.com/ghul-lang/ghul-code-review/main/fleet.json 2>/dev/null || true)
+        FLEET_JSON=$(curl -fsSL --retry 2 --retry-delay 2 --max-time 10 https://raw.githubusercontent.com/ghul-lang/ghul-code-review/main/fleet.json 2>/dev/null || true)
         if [ -z "$FLEET_JSON" ] || ! echo "$FLEET_JSON" | jq -e . >/dev/null 2>&1; then
           echo "::warning::could not fetch or parse fleet.json - falling back to this workflow's own built-in defaults"
           FLEET_JSON='{}'
@@ -953,7 +960,7 @@ jobs:
     - name: Install claude CLI
       if: steps.human_approval.outputs.found != 'true' && steps.dependency_only.outputs.match != 'true' && steps.content_changed.outputs.skip != 'true'
       run: |
-        curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_VERSION"
+        curl -fsSL --retry 5 --retry-delay 5 https://claude.ai/install.sh | bash -s -- "$CLAUDE_VERSION"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
     # A pass over the prose the pull request adds, run before the review and
