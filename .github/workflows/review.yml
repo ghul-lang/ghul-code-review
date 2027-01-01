@@ -507,11 +507,39 @@ jobs:
           echo "::notice::a human reviewer has already approved this PR — skipping the automated review"
         fi
 
+    # The fingerprint is taken over the diff with its hunk headers and blob
+    # hashes normalised out, so a rebase that shifts line numbers without
+    # changing the change still matches. It is carried in an HTML comment in
+    # the review body, which GitHub does not render, so the marker is
+    # invisible to readers but readable from the reviews API.
+    - name: Fingerprint the content under review
+      id: fingerprint
+      if: github.event_name == 'pull_request' && steps.human_approval.outputs.found != 'true'
+      run: |
+        set -euo pipefail
+
+        # Line numbers move under a rebase without the change differing, and
+        # so do the blob hashes on the index line. Neither is part of what a
+        # reviewer read, so neither belongs in the fingerprint.
+        #
+        # The title and body are in it because they are reviewed too: the
+        # description ships as the squash-merge commit message, and a finding
+        # about it is cleared by editing the description rather than by
+        # touching the diff. Over the diff alone, that edit would leave the
+        # fingerprint unchanged, the standing verdict would be re-posted, and
+        # a description finding could never be cleared at all.
+        {
+          sed -E 's/^@@ .* @@.*$/@@/; /^index [0-9a-f]+\.\.[0-9a-f]+/d' .review-context/diff.patch
+          jq -r '.title, (.body // "")' .review-context/pr.json
+        } > .review-context/fingerprint-input
+        fingerprint=$(sha256sum < .review-context/fingerprint-input | cut -d' ' -f1)
+        echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
+
     # A dependency bot's bump is approved here directly rather than by the
     # model. Detection is a heuristic (author, branch prefix and the authors
-    # of every commit), not proof - see ghul-lang/ghul#2006. A file outside
-    # the allowlist below, or a change that is not a version bump, falls
-    # through to the full review as normal.
+    # of every commit but a clean merge of the base branch), not proof - see
+    # ghul-lang/ghul#2006. A file outside the allowlist below, or a change
+    # that is not a version bump, falls through to the full review as normal.
     - name: Check for a mechanical dependency-only change
       id: dependency_only
       if: github.event_name == 'pull_request' && steps.human_approval.outputs.found != 'true' && inputs.dependency-fast-path
@@ -532,7 +560,9 @@ jobs:
         #
         # Every commit has to be authored by the bot alone, so a commit
         # someone else added to the bot's branch sends the change to the full
-        # review. A Co-authored-by trailer counts as another author.
+        # review. A Co-authored-by trailer counts as another author. The
+        # exception is a merge of the base branch that adds nothing of its
+        # own, whoever made it: updating the branch is not a change to read.
         bot_login=""
         if [ "$author" = "app/ghul-coder" ] && [[ "$head_ref" == renovate/* ]]; then
           bot_login="ghul-coder[bot]"
@@ -540,13 +570,56 @@ jobs:
           bot_login="dependabot[bot]"
         fi
 
+        # Fetches the history that is_clean_base_merge reads. The checkout is
+        # shallow, and only a branch with a commit by someone else needs more.
+        # File contents are left out, and git fetches the few a merge reads.
+        fetch_history() {
+          local base_ref head_sha unshallow=()
+          base_ref=$(jq -r '.baseRefName' .review-context/pr.json)
+          head_sha=$(jq -r '.headRefOid' .review-context/pr.json)
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            unshallow=(--unshallow)
+          fi
+          git fetch --quiet --no-tags --filter=blob:none "${unshallow[@]}" origin \
+            "+refs/heads/${base_ref}:refs/review/base" "+${head_sha}:refs/review/head"
+        }
+
+        # Whether a commit only brings the branch up to date with its base:
+        # a merge with two parents, the second a commit the base branch
+        # already has, whose files are exactly what git makes of merging the
+        # two. An edit made in the merge, or a conflict settled by hand,
+        # gives other files. The first parent is the branch itself, whose own
+        # commits are each checked in their turn.
+        is_clean_base_merge() {
+          local commit=$1 parents merged
+          read -r -a parents < <(git rev-list --no-walk --parents "$commit") || return 1
+          [ "${#parents[@]}" -eq 3 ] || return 1
+          git merge-base --is-ancestor "${parents[2]}" refs/review/base || return 1
+          merged=$(git merge-tree --write-tree "${parents[1]}" "${parents[2]}") || return 1
+          [ "$merged" = "$(git rev-parse "${commit}^{tree}")" ]
+        }
+
         looks_like_dependency_bot=false
-        if [ -n "$bot_login" ] && jq -e --arg bot "$bot_login" \
-            '(.commits | length) > 0 and all(.commits[]; (.authors | length) > 0 and all(.authors[]; .login == $bot))' \
-            .review-context/pr.json > /dev/null; then
+        if [ -n "$bot_login" ] && jq -e '(.commits | length) > 0' .review-context/pr.json > /dev/null; then
           looks_like_dependency_bot=true
-        elif [ -n "$bot_login" ]; then
-          echo "::notice::a commit on $head_ref is not authored by $bot_login alone - not taking the dependency fast path"
+          others=$(jq -r --arg bot "$bot_login" \
+            '.commits[] | select((.authors | length) == 0 or any(.authors[]; .login != $bot)) | .oid' \
+            .review-context/pr.json)
+
+          if [ -n "$others" ] && ! fetch_history; then
+            echo "::notice::could not fetch the history of $head_ref - not taking the dependency fast path"
+            looks_like_dependency_bot=false
+            others=""
+          fi
+
+          for commit in $others; do
+            if is_clean_base_merge "$commit"; then
+              echo "::notice::$commit only merges the base branch into $head_ref"
+            else
+              echo "::notice::$commit on $head_ref is not authored by $bot_login alone, and is not a clean merge of the base branch - not taking the dependency fast path"
+              looks_like_dependency_bot=false
+            fi
+          done
         fi
 
         # Version-pin files, lock files and workflow files only.
@@ -621,12 +694,15 @@ jobs:
       if: steps.dependency_only.outputs.match == 'true'
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
       run: |
         set -euo pipefail
         gh pr review "${{ env.PR_NUMBER }}" --repo "${{ github.repository }}" \
           --approve --body "**Not reviewed** - mechanical dependency-only update: a dependency bot changed only versions and hashes, in version-pin, lock and workflow files, so the model was not run.
 
-        CI is the gate for whether the bump itself is safe. A source-touching commit on this pull request routes back through the full review automatically."
+        CI is the gate for whether the bump itself is safe. A source-touching commit on this pull request routes back through the full review automatically.
+
+        <!-- review-fingerprint: ${FINGERPRINT} -->"
 
     # A push that leaves the reviewed content identical - a rebase, a merge
     # from the base branch, a force-push that only rewrites history - gets no
@@ -637,51 +713,30 @@ jobs:
     # still block. Re-reviewing would spend a full run to re-derive an answer
     # that is already posted.
     #
-    # The fingerprint is taken over the diff with its hunk headers and blob
-    # hashes normalised out, so a rebase that shifts line numbers without
-    # changing the change still matches. It is carried in an HTML comment in
-    # the review body, which GitHub does not render, so the marker is
-    # invisible to readers but readable from the reviews API.
-    #
     # Fails open in every uncertain direction: a review whose body carries no
     # marker (an older run, or a model that dropped it) simply does not
     # match, and the review proceeds.
     - name: Check whether the reviewed content has changed
       id: content_changed
       if: github.event_name == 'pull_request' && steps.human_approval.outputs.found != 'true' && steps.dependency_only.outputs.match != 'true'
+      env:
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
       run: |
         set -euo pipefail
-
-        # Line numbers move under a rebase without the change differing, and
-        # so do the blob hashes on the index line. Neither is part of what a
-        # reviewer read, so neither belongs in the fingerprint.
-        #
-        # The title and body are in it because they are reviewed too: the
-        # description ships as the squash-merge commit message, and a finding
-        # about it is cleared by editing the description rather than by
-        # touching the diff. Over the diff alone, that edit would leave the
-        # fingerprint unchanged, the standing verdict would be re-posted, and
-        # a description finding could never be cleared at all.
-        {
-          sed -E 's/^@@ .* @@.*$/@@/; /^index [0-9a-f]+\.\.[0-9a-f]+/d' .review-context/diff.patch
-          jq -r '.title, (.body // "")' .review-context/pr.json
-        } > .review-context/fingerprint-input
-        fingerprint=$(sha256sum < .review-context/fingerprint-input | cut -d' ' -f1)
-        echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
 
         # The newest live bot review carrying this fingerprint, and what it
         # decided. Either verdict counts: both are a review of this exact
         # content. A dismissed review is not live - dismissal withdraws the
         # verdict, so a rerun after one re-reviews this content instead of
         # re-posting what was withdrawn.
-        previous=$(jq -r --arg m "review-fingerprint: ${fingerprint}" \
+        previous=$(jq -r --arg m "review-fingerprint: ${FINGERPRINT}" \
           'last(.[] | select(.user.type == "Bot" and .state != "DISMISSED" and (.body // "" | contains($m))) | .state) // ""' \
           .review-context/reviews.json)
 
         if [ -n "$previous" ]; then
           echo "skip=true" >> "$GITHUB_OUTPUT"
           echo "previous_state=${previous}" >> "$GITHUB_OUTPUT"
-          echo "::notice::the reviewed content is unchanged since the last review (fingerprint ${fingerprint:0:12}, ${previous}) - re-posting that verdict without running the model"
+          echo "::notice::the reviewed content is unchanged since the last review (fingerprint ${FINGERPRINT:0:12}, ${previous}) - re-posting that verdict without running the model"
         else
           echo "skip=false" >> "$GITHUB_OUTPUT"
         fi
@@ -828,7 +883,7 @@ jobs:
         PR_NUMBER: ${{ env.PR_NUMBER }}
         REPO: ${{ github.repository }}
         PREVIOUS_STATE: ${{ steps.content_changed.outputs.previous_state }}
-        FINGERPRINT: ${{ steps.content_changed.outputs.fingerprint }}
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
       run: |
         set -euo pipefail
 
@@ -1103,7 +1158,7 @@ jobs:
         GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         # Carried into the review body so a later run can tell that the
         # content it is looking at has already been reviewed.
-        CONTENT_FINGERPRINT: ${{ steps.content_changed.outputs.fingerprint }}
+        CONTENT_FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
         MAINTAINER_REVIEW: ${{ inputs.maintainer-review }}
       run: |
         set -uo pipefail
