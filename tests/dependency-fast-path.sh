@@ -39,7 +39,7 @@ check() {
         --argjson commits "$commits" --argjson files "$files" '{
             author: { login: $author },
             headRefName: $head_ref,
-            commits: [ $commits[] | { authors: [ .[] | { login: . } ] } ],
+            commits: [ $commits | to_entries[] | { oid: "\(.key)", authors: [ .value[] | { login: . } ] } ],
             files: [ $files[] | { path: . } ]
         }' > "$work/.review-context/pr.json"
     printf '%s\n' "$diff" > "$work/.review-context/diff.patch"
@@ -192,6 +192,172 @@ check "a dependabot bump" true app/dependabot dependabot/npm_and_yarn/glob-14.0.
 @@ -1,1 +1,1 @@
 -    "glob": "^13.0.6",
 +    "glob": "^14.0.0",'
+
+# The cases below run in a shallow clone of a real repository, as the workflow
+# does, since they turn on what a merge commit holds.
+repos=$(mktemp -d)
+trap 'rm -rf "${repos:?}"' EXIT
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+# pins <compiler version> <test version>: writes the pin file, its two
+# versions far enough apart to merge without a conflict.
+pins() {
+    printf '%s\n' "compiler $1" a b c d e f g h "test $2" > Directory.Packages.props
+}
+
+# start <name>: a repository whose main has moved since the bot branched off
+# it, left with the bot's branch checked out.
+start() {
+    mkdir "$repos/$1"
+    cd "$repos/$1"
+    git init -q -b main
+    git config uploadpack.allowFilter true
+    git config uploadpack.allowAnySHA1InWant true
+    pins 1.0.0 1.0.0
+    echo one > main.ghul
+    git add .
+    git commit -qm base
+    git checkout -qb renovate/packages
+    pins 1.1.0 1.0.0
+    git commit -qam bump
+    git checkout -q main
+    echo two > main.ghul
+    git commit -qam "main moves"
+    git checkout -q renovate/packages
+}
+
+# check_repository <name> <expected match>: runs the check on the branch
+# checked out in the current directory, made by `start`. The commit called
+# `bump` is the bot's, and every other commit is somebody else's.
+check_repository() {
+    local name=$1 expected=$2 source work actual
+    source=$PWD
+    work=$source.clone
+    git clone -q --depth 1 --branch renovate/packages "file://$source" "$work"
+    mkdir "$work/.review-context"
+
+    git log --reverse --format='%H %s' main..renovate/packages | jq -Rn --arg head "$(git rev-parse HEAD)" '{
+        author: { login: "app/ghul-coder" },
+        baseRefName: "main",
+        headRefName: "renovate/packages",
+        headRefOid: $head,
+        commits: [ inputs | split(" ") | {
+            oid: .[0],
+            authors: [ { login: (if .[1] == "bump" then "ghul-coder[bot]" else "degory" end) } ]
+        } ],
+        files: [ { path: "Directory.Packages.props" } ]
+    }' > "$work/.review-context/pr.json"
+    git diff main...renovate/packages -- Directory.Packages.props > "$work/.review-context/diff.patch"
+
+    if [ -n "${break_origin:-}" ]; then
+        git -C "$work" remote set-url origin "file://$source.missing"
+    fi
+
+    if ! (cd "$work" && GITHUB_OUTPUT="$work/output" bash -c "$script" > "$work/log" 2>&1); then
+        actual="the check itself failed"
+    else
+        actual=$(sed -n 's/^match=//p' "$work/output")
+    fi
+
+    if [ "$actual" = "$expected" ]; then
+        echo "ok   $name"
+    else
+        echo "FAIL $name: match=$actual, expected $expected"
+        sed 's/^/    /' "$work/log"
+        failures=$((failures + 1))
+    fi
+    cd "$root"
+}
+
+# commit_tree <message> <parent>...: moves the branch to a commit of what is
+# staged, with exactly the parents given, in order.
+commit_tree() {
+    local message=$1 parent parents=() commit
+    shift
+    for parent in "$@"; do parents+=(-p "$(git rev-parse "$parent")"); done
+    commit=$(git commit-tree "$(git write-tree)" "${parents[@]}" -m "$message")
+    git merge --quit
+    git reset -q --soft "$commit"
+}
+
+start clean-merge
+git merge -q --no-edit main > /dev/null
+check_repository "a clean merge of the base branch by someone else" true
+
+start two-merges
+git merge -q --no-edit main > /dev/null
+git checkout -q main
+pins 1.0.0 2.0.0
+git commit -qam "main moves a pin"
+git checkout -q renovate/packages
+git merge -q --no-edit main > /dev/null
+check_repository "two clean merges, the second beside a pin main changed" true
+
+start stale-base
+git merge -q --no-edit main > /dev/null
+git checkout -q main
+echo three > main.ghul
+git commit -qam "main moves on"
+git checkout -q renovate/packages
+check_repository "a clean merge of a base branch that has moved on since" true
+
+start edited-merge
+git merge -q --no-commit --no-ff main > /dev/null 2>&1
+pins 6.6.6 1.0.0
+git add .
+git commit -qm "merge main"
+check_repository "a merge with a version edited in it" false
+
+start other-branch
+git checkout -q main
+git checkout -qb other
+pins 1.0.0 6.6.6
+git commit -qam bump
+git checkout -q renovate/packages
+git merge -q --no-edit other > /dev/null
+check_repository "a merge of a branch that is not the base, with the bot's commit on it" false
+
+start conflict
+git checkout -q main
+pins 1.0.5 1.0.0
+git commit -qam "main moves the same pin"
+git checkout -q renovate/packages
+git merge -q main > /dev/null || true
+pins 1.1.0 1.0.0
+git add .
+git commit -qm "merge main"
+check_repository "a merge with a conflict settled by hand" false
+
+start octopus
+git checkout -q main
+git checkout -qb side HEAD~1
+echo side > side.ghul
+git add .
+git commit -qm side
+git checkout -q main
+git merge -q --no-edit side
+git checkout -q renovate/packages
+git merge -q --no-commit main > /dev/null 2>&1
+commit_tree "merge main" renovate/packages main side
+check_repository "an octopus merge, though its files are a clean merge's" false
+
+start swapped
+git merge -q --no-commit --no-ff main > /dev/null 2>&1
+commit_tree "merge main" main renovate/packages
+check_repository "a merge with its parents swapped" false
+
+start merge-then-commit
+git merge -q --no-edit main > /dev/null
+pins 6.6.6 1.0.0
+git commit -qam "another version"
+check_repository "a commit by someone else after a clean merge" false
+
+start no-history
+git merge -q --no-edit main > /dev/null
+break_origin=1 check_repository "a clean merge whose history cannot be fetched" false
 
 # A repository turns the fast path off with dependency-fast-path: false, which
 # the step's condition reads.
